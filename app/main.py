@@ -28,6 +28,22 @@ from .schemas import (
     PlanResponse,
     ResolveBatchRequest,
 )
+from .transfer import (
+    TransferError,
+    apply_additions,
+    apply_reports,
+    build_package,
+    load_package,
+    query_kinship,
+    reexport,
+)
+from .transfer_schemas import (
+    HandoffPackageOut,
+    KinshipRequest,
+    KinshipResponse,
+    ReexportRequest,
+    TransferRequest,
+)
 
 app = FastAPI(
     title="Conservation Farm Mating Planner",
@@ -199,6 +215,105 @@ app.include_router(router, prefix="/api")
 app.include_router(router, prefix="/mating")
 
 
+# --------------------------------------------------------------------------- #
+# Herd-transfer handoff API
+# --------------------------------------------------------------------------- #
+transfer_router = APIRouter(tags=["herd-transfer"])
+
+
+def _updated_loaded(request) -> "object":
+    """Parse the package, fold in additions and reported attributions."""
+    loaded = load_package(request.package.to_dict())
+    loaded = apply_additions(
+        loaded, [addition.model_dump() for addition in request.additions]
+    )
+    reports = {}
+    for report in request.reports:
+        if report.ordinal is None and not report.animal:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"reported attribution for batch {report.batch!r} must name "
+                    "candidate ordinal 1/2 or a candidate animal"
+                ),
+            )
+        value: dict = {}
+        if report.ordinal is not None:
+            value["ordinal"] = report.ordinal
+        if report.animal is not None:
+            value["animal"] = report.animal
+        reports[report.batch] = value
+    loaded = apply_reports(loaded, reports)
+    return loaded
+
+
+@transfer_router.post(
+    "/transfer/export",
+    response_model=HandoffPackageOut,
+    responses={422: {"description": "unknown animal or malformed pedigree"}},
+)
+def export_package(request: TransferRequest) -> HandoffPackageOut:
+    """Cut a JSON handoff package for the transferred cattle.
+
+    Only the transferred animals keep their numbers; every other required
+    ancestor is renamed to an opaque placeholder.  Ambiguous semen batches
+    keep their labels, but their two candidate bulls are referenced by their
+    original candidate order (ordinal 1 and 2).
+    """
+    try:
+        pedigree, animals = request.to_domain()
+        package, _ = build_package(pedigree, animals)
+    except (TransferError, PedigreeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return HandoffPackageOut(**package.to_dict())
+
+
+@transfer_router.post(
+    "/transfer/kinship",
+    response_model=KinshipResponse,
+    responses={422: {"description": "invalid package, report or animal pair"}},
+)
+def transfer_kinship(request: KinshipRequest) -> KinshipResponse:
+    """Kinship of arbitrary pairs on a fresh instance, from one handoff package.
+
+    Lists every feasible batch-attribution combination and, for each one, the
+    exact kinship coefficient (reduced fraction) of every requested pair.
+    Supplementary descendants and newly established batch attributions may be
+    reported in the same request; a report matching no feasible combination is
+    rejected.
+    """
+    try:
+        loaded = _updated_loaded(request)
+        body = query_kinship(loaded, [tuple(pair) for pair in request.pairs])
+    except (TransferError, PedigreeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return KinshipResponse(**body)
+
+
+@transfer_router.post(
+    "/transfer/reexport",
+    response_model=HandoffPackageOut,
+    responses={422: {"description": "invalid package, report or selection"}},
+)
+def transfer_reexport(request: ReexportRequest) -> HandoffPackageOut:
+    """Package any subset of the imported animals (and added descendants).
+
+    The new package preserves previously established attributions and carries
+    enough ancestor material that the next farm sees exactly the same feasible
+    combinations and coefficients as under the full original pedigree.
+    """
+    try:
+        loaded = _updated_loaded(request)
+        package = reexport(loaded, request.animals)
+    except (TransferError, PedigreeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return HandoffPackageOut(**package.to_dict())
+
+
+app.include_router(transfer_router)
+app.include_router(transfer_router, prefix="/api")
+
+
 @app.get("/health", response_model=HealthResponse, tags=["ops"])
 def health() -> HealthResponse:
     return HealthResponse(status="ok", version=__version__)
@@ -214,5 +329,8 @@ def root() -> JSONResponse:
             "health": "/health",
             "plan": "/plan",
             "replan_after_resolution": "/plan/resolved",
+            "transfer_export": "/transfer/export",
+            "transfer_kinship": "/transfer/kinship",
+            "transfer_reexport": "/transfer/reexport",
         }
     )
